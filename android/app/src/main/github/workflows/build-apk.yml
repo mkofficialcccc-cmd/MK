@@ -1,0 +1,99 @@
+name: Build EuroCV Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+          cache: true
+
+      - name: Create Flutter project skeleton (Android + iOS)
+        run: |
+          # Create temporary project then restore our sources
+          flutter create --org com.eurocv --project-name eurocv --platforms=android,ios temp_eurocv
+          # Move generated Android/iOS folders into place if missing
+          if [ ! -d android ]; then mv temp_eurocv/android .; fi
+          if [ ! -d ios ]; then mv temp_eurocv/ios .; fi
+          rm -rf temp_eurocv
+
+      - name: Patch Android Gradle (compileSdk 34, targetSdk 34, minSdk 23, no minify)
+        run: |
+          # android/app/build.gradle
+          APP_BUILD="android/app/build.gradle"
+          if [ -f "$APP_BUILD" ]; then
+            # Force SDK versions
+            sed -i 's/compileSdkVersion [0-9]*/compileSdk 34/' "$APP_BUILD" || true
+            sed -i 's/compileSdk [0-9]*/compileSdk 34/' "$APP_BUILD" || true
+            sed -i 's/targetSdkVersion [0-9]*/targetSdk 34/' "$APP_BUILD" || true
+            sed -i 's/targetSdk [0-9]*/targetSdk 34/' "$APP_BUILD" || true
+            sed -i 's/minSdkVersion [0-9]*/minSdk 23/' "$APP_BUILD" || true
+            sed -i 's/minSdk [0-9]*/minSdk 23/' "$APP_BUILD" || true
+
+            # Disable minification & resource shrinking for release
+            if ! grep -q "minifyEnabled false" "$APP_BUILD"; then
+              sed -i '/buildTypes {/,/}/ {
+                /release {/a\            minifyEnabled false\n            shrinkResources false
+              }' "$APP_BUILD" || true
+            fi
+
+            # Inject AppLovin SDK key into defaultConfig manifestPlaceholders
+            if ! grep -q "manifestPlaceholders" "$APP_BUILD"; then
+              sed -i '/defaultConfig {/a\        manifestPlaceholders = [APPLOVIN_SDK_KEY: System.getenv("APPLOVIN_SDK_KEY") ?: ""]' "$APP_BUILD"
+            fi
+          fi
+
+          # Also patch root build.gradle if needed for repositories
+          ROOT_BUILD="android/build.gradle"
+          if [ -f "$ROOT_BUILD" ]; then
+            if ! grep -q "maven.google.com" "$ROOT_BUILD"; then
+              echo "Google Maven already present or will be resolved by Flutter."
+            fi
+          fi
+
+      - name: Restore project sources from git
+        run: |
+          git checkout -- pubspec.yaml lib/main.dart android/app/src/main/AndroidManifest.xml || true
+          # Ensure lib folder exists
+          mkdir -p lib
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Build release APK
+        env:
+          APPLOVIN_SDK_KEY: ${{ secrets.APPLOVIN_SDK_KEY }}
+          APPLOVIN_ANDROID_REWARDED_ID: ${{ secrets.APPLOVIN_ANDROID_REWARDED_ID }}
+        run: |
+          flutter build apk --release \
+            --dart-define=APPLOVIN_SDK_KEY=${{ secrets.APPLOVIN_SDK_KEY }} \
+            --dart-define=APPLOVIN_ANDROID_REWARDED_ID=${{ secrets.APPLOVIN_ANDROID_REWARDED_ID }}
+
+      - name: Upload EuroCV Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EuroCV-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
